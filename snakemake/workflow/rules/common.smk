@@ -546,6 +546,308 @@ def check_CONTRAST_and_META(config):
         check_meta_file(config['META'], dream=dream)
 
 
+MSHEET_GENE_HEADERS = {
+    "gene_id",
+    "geneid",
+    "gene_name",
+    "genename",
+    "gene_symbol",
+    "genesymbol",
+    "symbol",
+    "gene",
+    "name",
+    "id",
+    "ensembl",
+    "ensembl_id",
+    "ensembl_gene_id",
+    "hgnc_symbol",
+    "mgi_symbol",
+    "external_gene_name",
+}
+MSHEET_SYMBOL_HEADERS = [
+    "gene_symbol",
+    "genesymbol",
+    "symbol",
+    "hgnc_symbol",
+    "mgi_symbol",
+    "external_gene_name",
+    "gene_name",
+    "genename",
+    "gene",
+    "name",
+]
+MSHEET_ID_HEADERS = [
+    "gene_id",
+    "geneid",
+    "ensembl",
+    "ensembl_id",
+    "ensembl_gene_id",
+    "id",
+]
+MSHEET_NON_GENE_HEADERS = {
+    "gene_type",
+    "genetype",
+    "description",
+    "chromosome",
+    "chr",
+    "strand",
+    "start",
+    "end",
+    "length",
+    "biotype",
+    "gene_biotype",
+}
+MSHEET_LFC_HEADERS = [
+    "log2foldchange_shrunken",
+    "log2foldchange_shrinked",
+    "log2foldchange",
+    "log2_fold_change",
+    "log2fc",
+    "logfc",
+    "log2_fc",
+    "lfc",
+    "foldchange",
+    "fold_change",
+]
+MSHEET_STAT_HEADERS = [
+    "stat",
+    "wald_stat",
+    "waldstat",
+    "wald",
+    "t",
+    "score",
+    "rank",
+    "ranking_metric",
+    "metric",
+]
+MSHEET_PVALUE_RE = re.compile(
+    r"(^|_)(p_?values?|p_?vals?|padj|p_adj|adj_p|fdr|q_?values?|q_?vals?)(_|$)"
+)
+MSHEET_ENSEMBL_RE = re.compile(r"^ENS[A-Z]*G[0-9]+(\.[0-9]+)?$", re.IGNORECASE)
+
+
+def _msheet_normalize_colname(name):
+    name = str(name).strip().lstrip("#").strip().lower()
+    name = re.sub(r"[\s\.\-]+", "_", name)
+    name = re.sub(r"_+", "_", name).strip("_")
+    return name
+
+
+def _msheet_as_numeric(series):
+    return pd.to_numeric(series, errors="coerce")
+
+
+def _msheet_numeric_fraction(series):
+    values = _msheet_as_numeric(series)
+    if len(values) == 0:
+        return 0.0
+    return float(values.notna().mean())
+
+
+def _msheet_looks_like_ensembl(series):
+    sample = series.dropna().astype(str).str.strip()
+    sample = sample[sample != ""]
+    if sample.empty:
+        return False
+    return float(sample.map(lambda x: bool(MSHEET_ENSEMBL_RE.match(x))).mean()) >= 0.5
+
+
+def _msheet_sanitize_comparison_name(name):
+    name = str(name).replace("#", "").strip()
+    name = re.sub(r"[^\w]+", "_", name).strip("_")
+    if not name:
+        raise ValueError("MSHEET comparison name is empty after sanitizing")
+    return name
+
+
+def _msheet_comparison_name(sheet_name, columns):
+    """
+    Classic MSHEET files put the comparison name in the first header cell.
+    DEG-style sheets often start with GeneID/GeneName, so fall back to the sheet name.
+    """
+    first_header = _msheet_normalize_colname(columns[0])
+    if first_header in MSHEET_GENE_HEADERS or first_header == "":
+        return _msheet_sanitize_comparison_name(sheet_name)
+    return _msheet_sanitize_comparison_name(columns[0])
+
+
+def _msheet_pick_named_column(norm_names, candidates, skip=None):
+    skip = skip or set()
+    for candidate in candidates:
+        for idx, norm in enumerate(norm_names):
+            if idx in skip:
+                continue
+            if norm == candidate:
+                return idx
+    return None
+
+
+def _msheet_pick_gene_column(df, norm_names):
+    # Classic 2-column MSHEET: first column is gene, second is rank.
+    if df.shape[1] == 2 and _msheet_numeric_fraction(df.iloc[:, 1]) >= 0.8:
+        return 0
+
+    first_header = norm_names[0]
+    first_is_gene_header = first_header in MSHEET_GENE_HEADERS
+    # Wide MSHEET sheets still follow the convention that column 1 holds gene symbols,
+    # even when the header is a comparison name such as Comparison1.
+    if (
+        not first_is_gene_header
+        and first_header not in MSHEET_NON_GENE_HEADERS
+        and _msheet_numeric_fraction(df.iloc[:, 0]) < 0.5
+        and not _msheet_looks_like_ensembl(df.iloc[:, 0])
+    ):
+        return 0
+
+    symbol_idx = _msheet_pick_named_column(norm_names, MSHEET_SYMBOL_HEADERS)
+    if symbol_idx is not None and _msheet_numeric_fraction(df.iloc[:, symbol_idx]) < 0.5:
+        return symbol_idx
+
+    id_idx = _msheet_pick_named_column(norm_names, MSHEET_ID_HEADERS)
+    if id_idx is not None and _msheet_numeric_fraction(df.iloc[:, id_idx]) < 0.5:
+        if _msheet_looks_like_ensembl(df.iloc[:, id_idx]):
+            for idx, norm in enumerate(norm_names):
+                if idx == id_idx or norm in MSHEET_NON_GENE_HEADERS:
+                    continue
+                if (
+                    _msheet_numeric_fraction(df.iloc[:, idx]) < 0.5
+                    and not _msheet_looks_like_ensembl(df.iloc[:, idx])
+                ):
+                    return idx
+        return id_idx
+
+    for idx, norm in enumerate(norm_names):
+        if norm in MSHEET_NON_GENE_HEADERS:
+            continue
+        if _msheet_numeric_fraction(df.iloc[:, idx]) < 0.5:
+            return idx
+
+    raise ValueError("Could not detect a gene ID/symbol column in MSHEET sheet")
+
+
+def _msheet_rank_column_score(series, norm_name):
+    values = _msheet_as_numeric(series).dropna()
+    if values.empty:
+        return None
+    n_pos = int((values > 0).sum())
+    n_neg = int((values < 0).sum())
+    signed = n_pos > 0 and n_neg > 0
+    max_abs = float(values.abs().max())
+    value_range = float(values.max() - values.min())
+    in_unit_interval = bool(((values >= 0) & (values <= 1)).all())
+    pvalue_like = bool(MSHEET_PVALUE_RE.search(norm_name)) or (
+        in_unit_interval and not signed and max_abs <= 1
+    )
+    return {
+        "signed": signed,
+        "max_abs": max_abs,
+        "range": value_range,
+        "pvalue_like": pvalue_like,
+    }
+
+
+def _msheet_pick_rank_column(df, norm_names, gene_idx):
+    if df.shape[1] == 2 and _msheet_numeric_fraction(df.iloc[:, 1]) >= 0.8:
+        return 1
+
+    skip = {gene_idx}
+    lfc_idx = _msheet_pick_named_column(norm_names, MSHEET_LFC_HEADERS, skip=skip)
+    if lfc_idx is not None and _msheet_numeric_fraction(df.iloc[:, lfc_idx]) >= 0.8:
+        return lfc_idx
+
+    stat_idx = _msheet_pick_named_column(norm_names, MSHEET_STAT_HEADERS, skip=skip)
+    if stat_idx is not None and _msheet_numeric_fraction(df.iloc[:, stat_idx]) >= 0.8:
+        return stat_idx
+
+    candidates = []
+    for idx, norm in enumerate(norm_names):
+        if idx == gene_idx:
+            continue
+        if _msheet_numeric_fraction(df.iloc[:, idx]) < 0.8:
+            continue
+        score = _msheet_rank_column_score(df.iloc[:, idx], norm)
+        if score is None:
+            continue
+        candidates.append((idx, score))
+
+    if not candidates:
+        raise ValueError("Could not detect a numeric ranking column in MSHEET sheet")
+
+    non_p = [c for c in candidates if not c[1]["pvalue_like"]]
+    pool = non_p if non_p else candidates
+
+    def sort_key(item):
+        idx, score = item
+        return (
+            1 if score["signed"] else 0,
+            1 if score["max_abs"] > 1 else 0,
+            score["range"],
+            -idx,
+        )
+
+    pool = sorted(pool, key=sort_key, reverse=True)
+    return pool[0][0]
+
+
+def _standardize_msheet_sheet(sheet_df, comparison_name):
+    """
+    Convert one MSHEET sheet into a 2-column RNK table.
+    """
+    if sheet_df.shape[1] < 2:
+        raise ValueError(
+            "MSHEET sheet '{}' must contain at least 2 columns".format(comparison_name)
+        )
+
+    sheet_df = sheet_df.copy()
+    sheet_df.columns = [str(c).replace("#", "").strip() for c in sheet_df.columns]
+    norm_names = [_msheet_normalize_colname(c) for c in sheet_df.columns]
+    gene_idx = _msheet_pick_gene_column(sheet_df, norm_names)
+    rank_idx = _msheet_pick_rank_column(sheet_df, norm_names, gene_idx)
+
+    out = pd.DataFrame(
+        {
+            "# " + comparison_name: sheet_df.iloc[:, gene_idx].astype(str).str.strip(),
+            str(sheet_df.columns[rank_idx]): _msheet_as_numeric(sheet_df.iloc[:, rank_idx]),
+        }
+    )
+    out = out.replace({"# " + comparison_name: {"": pd.NA, "nan": pd.NA, "None": pd.NA}})
+    out = out.dropna()
+    if out.empty:
+        raise ValueError(
+            "MSHEET sheet '{}' has no usable gene/rank rows".format(comparison_name)
+        )
+    return out
+
+
+def _msheet_rnk_unchanged(new_df, saved_path):
+    if not Path(saved_path).exists():
+        return False
+    saved = pd.read_table(saved_path)
+    if saved.shape[1] < 2 or new_df.shape[1] < 2:
+        return False
+
+    new_cmp = pd.DataFrame(
+        {
+            "gene": new_df.iloc[:, 0].astype(str).str.strip().str.upper(),
+            "rank": _msheet_as_numeric(new_df.iloc[:, 1]),
+        }
+    ).dropna()
+    saved_cmp = pd.DataFrame(
+        {
+            "gene": saved.iloc[:, 0].astype(str).str.strip().str.upper(),
+            "rank": _msheet_as_numeric(saved.iloc[:, 1]),
+        }
+    ).dropna()
+    if len(new_cmp) != len(saved_cmp):
+        return False
+
+    new_cmp = new_cmp.sort_values(["gene", "rank"]).reset_index(drop=True)
+    saved_cmp = saved_cmp.sort_values(["gene", "rank"]).reset_index(drop=True)
+    if not new_cmp["gene"].equals(saved_cmp["gene"]):
+        return False
+    return bool(((new_cmp["rank"] - saved_cmp["rank"]).abs() < 1e-10).all())
+
+
 def split_msheet_rnk_file(config):
     """
     split MSHEET into multiple rnk files, and change config['RNKS'] to the new list
@@ -553,6 +855,7 @@ def split_msheet_rnk_file(config):
     caveat: you can't run this function more than once, the second run will fail because the updated config['RNKS']
             is not MSHEET
     """
+    rnk_file_names = []
     if config['START'] == "RNK" and 'MSHEET' in config and config['MSHEET']:
         if len(config['RNKS']) > 1:
             raise ValueError("If MSHEET is True, only one RNK file is allowed")
@@ -564,30 +867,26 @@ def split_msheet_rnk_file(config):
 
         #split sheets
         dfs = pd.read_excel(msheet_fname,sheet_name=None)
-        rnk_file_names = []
+        seen_names = set()
         for sheet_name, sheet_df in dfs.items():
-            sheet_df.columns = sheet_df.columns.str.replace("#","")
-            sheet_df.columns = sheet_df.columns.str.strip()
-            sheet_df.columns = sheet_df.columns.str.replace(" ","_")
-            # column name need # for GSEA to recognize
-            if not sheet_df.columns[0].startswith("#"):
-                sheet_df.columns = ["# " + sheet_df.columns[0]] + sheet_df.columns[1:].to_list()
-            # index element is immutable
-            # comparison_name for snakemake can't have #
-            comparison_name = sheet_df.columns[0].replace("#","").strip()
+            comparison_name = _msheet_comparison_name(sheet_name, sheet_df.columns)
+            if comparison_name in seen_names:
+                raise ValueError(
+                    "MSHEET comparison name '{}' is duplicated. "
+                    "Use unique first-header comparison names or unique sheet names.".format(
+                        comparison_name
+                    )
+                )
+            seen_names.add(comparison_name)
+
+            rnk_df = _standardize_msheet_sheet(sheet_df, comparison_name)
             config_RNKS_ = f"{comparison_name}.rnk.txt"  # to replace config['RNKS']
             rnk_file_names.append(config_RNKS_)
 
             single_sheet_fname = 'meta/' + config_RNKS_
-            if Path(single_sheet_fname).exists():
-                saved = pd.read_table(single_sheet_fname)
-                val1 = pd.to_numeric(sheet_df.iloc[:, 1], errors = 'coerce')
-                val2 = pd.to_numeric(saved.iloc[:, 1], errors = 'coerce')
-
-                if all(val1 - val2 < 1e-10):
-                #if all(sheet_df.iloc[:, 1] - saved.iloc[:, 1] < 1e-10):  # small error float comparison
-                    continue  # skip if the same to avoid re-run rule GSEA
-            sheet_df.to_csv(single_sheet_fname,sep="\t",index=False)
+            if _msheet_rnk_unchanged(rnk_df, single_sheet_fname):
+                continue  # skip if the same to avoid re-run rule GSEA
+            rnk_df.to_csv(single_sheet_fname,sep="\t",index=False)
 
     return rnk_file_names
 
